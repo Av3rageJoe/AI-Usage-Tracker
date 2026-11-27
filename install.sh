@@ -10,7 +10,8 @@
 #   ~/Library/LaunchAgents/io.github.av3ragejoe.ai-usage-tracker.plist   start at login
 #
 # It never reads, copies or moves a credential. Codex and Claude Code keep their own
-# logins; the widget only reads usage with them, in place.
+# logins; the widget only reads usage with them, in place. An ElevenLabs key, if you add
+# one from the card, goes to the login Keychain, never to a file.
 set -eu
 : "${HOME:?HOME must be set}"
 
@@ -35,7 +36,8 @@ trap 'rm -rf "$BUILD"' EXIT
 # 1. Scripts and config. Existing account lists are kept; only missing ones are seeded.
 mkdir -p "$APP_HOME/cache"
 chmod 700 "$APP_HOME"
-install -m 644 "$REPO/scripts/statusline.py" "$REPO/scripts/work-mode.py" "$APP_HOME/"
+install -m 644 "$REPO/scripts/statusline.py" "$REPO/scripts/work-mode.py" \
+  "$REPO/scripts/elevenlabs-usage.py" "$APP_HOME/"
 install -m 755 "$REPO/scripts/ai-usage" "$APP_HOME/"
 [ -f "$APP_HOME/codex-accounts.json" ] || cat > "$APP_HOME/codex-accounts.json" <<'EOF'
 {

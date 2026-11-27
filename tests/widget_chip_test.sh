@@ -54,4 +54,18 @@ check "Codex unreadable keeps the Claude segment" \
   '{"mode": "NORMAL", "claude": {"7d": 12}}' \
   'codex?:red CL12:green'
 
+# ElevenLabs joins the chip once a key is saved (a third --chip-from file); none, no segment.
+el() {  # name  elevenlabs-json  expected
+  N=$((N + 1))
+  printf '%s' "$2" > "$TMP/el.json"
+  printf '%s' '{"mode": "NORMAL", "claude": {"7d": 12}}' > "$TMP/wm.json"
+  printf '%s' '{"warn_at": 60, "alert_at": 85, "accounts": [{"label": "A", "home": "~/.codex", "slots": {"7d": {"pct": 43}}}]}' > "$TMP/sl.json"
+  got="$("$WIDGET" --chip-from "$TMP/sl.json" "$TMP/wm.json" "$TMP/el.json")"
+  [ "$got" = "$3" ] || { echo "FAIL $1: got [$got] want [$3]"; exit 1; }
+  echo "ok   $1"
+}
+el "ElevenLabs credits follow Claude" '{"connected": true, "reason": null, "pct": 91.2}' 'A43:green CL12:green EL91:red'
+el "a rejected ElevenLabs key says so" '{"connected": true, "reason": "key-rejected"}' 'A43:green CL12:green EL?:red'
+el "no ElevenLabs key adds nothing" '{"connected": false, "reason": "no-key"}' 'A43:green CL12:green'
+
 echo "widget-chip: $N/$N pass"

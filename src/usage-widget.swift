@@ -2,11 +2,12 @@
 // showing how much of each Codex account's and Claude's usage window is spent.
 // Built into "AI Usage Tracker.app" by install.sh.
 //
-// It reads NOTHING itself and never touches a credential. Every figure comes from two
+// It reads NOTHING itself and never stores a credential. Every figure comes from three
 // scripts installed beside its config in $AI_USAGE_TRACKER_HOME (~/.ai-usage-tracker):
 //
 //   statusline.py --json     live per-account Codex read; ALSO writes the live cache
 //   work-mode.py  --json     Claude's own window and the resulting MODE
+//   elevenlabs-usage.py --json   ElevenLabs credits, once a key is saved (hidden otherwise)
 //
 // That order is load-bearing: work-mode reuses statusline's live cache while it is
 // inside LIVE_TTL, so one refresh tick costs one API turn per Codex account, not two.
@@ -23,6 +24,12 @@
 //   Claude  Claude Code has no device-code login. Terminal runs `claude auth login`; its
 //           link works in any browser and the page's code must come back to be pasted.
 //           The launcher's exit status 0 is what appends the account.
+//   ElevenLabs  No sign-in exists for apps, so ElevenLabsWindow opens the API keys page and
+//           walks the user through a read-only key. The pasted key goes to
+//           elevenlabs-usage.py on stdin, which saves it to the Keychain only once
+//           ElevenLabs accepts it; the widget never stores it.
+//
+//   usage-widget --shot-connect <path> [empty|error|permission|success|pasted]   that window, as a PNG
 //
 //   usage-widget --device-login <label> <home>   the Codex add flow headless (for tests)
 //   usage-widget --shot-login <path>             render the link window to a PNG
@@ -676,11 +683,17 @@ let iconPath: String? = CommandLine.arguments.firstIndex(of: "--icon")
 let checkMenusMode = CommandLine.arguments.contains("--check-menus")
 let loginShotPath: String? = CommandLine.arguments.firstIndex(of: "--shot-login")
     .flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
-// --chip-from <statusline.json> <work-mode.json>: run build() on saved output and print
-// each chip segment with its colour, so every branch is testable without the network.
-let chipFrom: [String]? = CommandLine.arguments.firstIndex(of: "--chip-from")
-    .flatMap { $0 + 2 < CommandLine.arguments.count
-        ? Array(CommandLine.arguments[($0 + 1)...($0 + 2)]) : nil }
+// --chip-from <statusline.json> <work-mode.json> [elevenlabs.json]: run build() on saved
+// output and print each chip segment with its colour, so every branch is testable offline.
+let chipFrom: [String]? = CommandLine.arguments.firstIndex(of: "--chip-from").flatMap { i in
+    let files = Array(CommandLine.arguments.dropFirst(i + 1).prefix(3)).filter { !$0.hasPrefix("--") }
+    return files.count >= 2 ? files : nil
+}
+let connectShot: (path: String, state: String)? = CommandLine.arguments.firstIndex(of: "--shot-connect")
+    .flatMap { i in
+        guard i + 1 < CommandLine.arguments.count else { return nil }
+        return (CommandLine.arguments[i + 1], i + 2 < CommandLine.arguments.count ? CommandLine.arguments[i + 2] : "empty")
+    }
 // Headless account edits: the same load/save the Accounts menu uses, so a test can
 // prove statusline.py and this file agree about codex-accounts.json.
 //   --accounts                     list them
@@ -792,7 +805,7 @@ func accountsCLI(_ args: [String]) -> Bool {
 }
 
 let headless = dumpMode || shotPath != nil || iconPath != nil || checkMenusMode
-    || loginShotPath != nil || chipFrom != nil
+    || loginShotPath != nil || chipFrom != nil || connectShot != nil
 
 // MARK: - palette
 // Follows the system appearance the way an iOS widget does, rather than pinning one
@@ -821,6 +834,7 @@ let hairline = dyn(rgb(0, 0, 0, 0.06), rgb(1, 1, 1, 0.07))
 let track = dyn(rgb(0.91, 0.91, 0.929), rgb(0.247, 0.247, 0.263))
 let codexTint = dyn(rgb(0.957, 0.965, 0.961), rgb(1, 1, 1, 0.045))
 let claudeTint = dyn(rgb(0.984, 0.953, 0.937), rgb(0.851, 0.467, 0.341, 0.11))
+let elevenTint = dyn(rgb(0.949, 0.949, 0.973), rgb(0.55, 0.55, 1.0, 0.08))
 let buttonBG = dyn(rgb(0.941, 0.941, 0.953), rgb(1, 1, 1, 0.08))
 let buttonInk = dyn(rgb(0.541, 0.541, 0.561), rgb(0.631, 0.631, 0.651))
 
@@ -881,6 +895,17 @@ enum Logos {
     static let claude: NSImage = installedIcon(["com.anthropic.claudefordesktop"])
         ?? drawnMark("✳", rgb(0.851, 0.467, 0.341))
 
+    // ElevenLabs ships no Mac app to borrow an icon from, so its two-bar mark is drawn.
+    static let eleven: NSImage = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+        rgb(0.07, 0.07, 0.08).setFill()
+        NSBezierPath(roundedRect: rect.insetBy(dx: 3, dy: 3), xRadius: 7, yRadius: 7).fill()
+        NSColor.white.setFill()
+        for x in [12.0, 17.0] {
+            NSBezierPath(roundedRect: NSRect(x: x, y: 9, width: 3, height: 14), xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        return true
+    }
+
     static func installedIcon(_ bundleIDs: [String]) -> NSImage? {
         for id in bundleIDs {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
@@ -924,6 +949,28 @@ func shortReset(_ epoch: Double?) -> String {
     return "\(max(m, 1))m"
 }
 
+/// 37214 -> "37.2k", 100000 -> "100k", 2500000 -> "2.5M".
+func compactCount(_ n: Double) -> String {
+    guard n.isFinite, n >= 0 else { return "?" }
+    if n < 1000 { return String(Int(n)) }
+    let (value, unit) = n >= 1e6 ? (n / 1e6, "M") : (n / 1e3, "k")
+    let text = String(format: value < 100 ? "%.1f" : "%.0f", value)
+    return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + unit
+}
+
+/// Why the ElevenLabs section has no figure, in plain words.
+func elevenProblem(_ reason: String) -> String {
+    if reason.hasPrefix("missing-permission:") {
+        return "The saved key can't read your usage — set User to Access on it in ElevenLabs."
+    }
+    switch reason {
+    case "key-rejected": return "ElevenLabs no longer accepts the saved key — replace it from the ⋯ menu."
+    case "rate-limited": return "ElevenLabs asked to slow down; the next refresh tries again."
+    case "unreachable": return "Couldn't reach ElevenLabs."
+    default: return "No figure from ElevenLabs (\(reason))."
+    }
+}
+
 /// work-mode.py reports Claude's resets as ISO 8601 with microseconds, which
 /// ISO8601DateFormatter does not parse — so the fraction is dropped first.
 func isoEpoch(_ raw: Any?) -> Double? {
@@ -933,24 +980,32 @@ func isoEpoch(_ raw: Any?) -> Double? {
 }
 
 /// Run a python script and decode its stdout as JSON. Returns nil on any failure — a
-/// widget that cannot read is one that says so, never one that shows a guess.
-func runJSON(_ script: String) -> [String: Any]? {
+/// widget that cannot read is one that says so, never one that shows a guess. `input` goes
+/// to its stdin, so an API key never sits on a command line, where `ps` would show it.
+func runScript(_ script: String, _ arguments: [String], input: String? = nil) -> [String: Any]? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-    p.arguments = [script, "--json"]
+    p.arguments = [script] + arguments
     // Explicit /usr/bin/python3 and a clean env: whichever virtualenv happens to be
     // active in a login shell must not decide whether the widget works.
     var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin"]
     if let appHomeOverride { env["AI_USAGE_TRACKER_HOME"] = appHomeOverride }
     p.environment = env
-    let out = Pipe()
+    let out = Pipe(), feed = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
+    if input != nil { p.standardInput = feed } else { p.standardInput = FileHandle.nullDevice }
     do { try p.run() } catch { return nil }
+    if let input {
+        feed.fileHandleForWriting.write(Data((input + "\n").utf8))
+        try? feed.fileHandleForWriting.close()
+    }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
 }
+
+func runJSON(_ script: String) -> [String: Any]? { runScript(script, ["--json"]) }
 
 // MARK: - model
 
@@ -971,12 +1026,21 @@ struct AccountRow {
     var badge: Badge?
 }
 
+/// ElevenLabs on the card; nil while no key is saved, which hides the section.
+struct ElevenRow {
+    var plan = ""
+    var credits: UsageWindow?   // nil = no figure, and `problem` says why
+    var detail = ""             // "37.2k of 100k credits"
+    var problem = ""
+}
+
 struct Model {
     var accounts: [AccountRow] = []
     var codexReadable = true
     var claude: [UsageWindow] = []
     var claudeReadable = true
     var claudePlan = ""    // "Max 5×"
+    var eleven: ElevenRow?
     var mode = "UNKNOWN"
     var why = ""
     var warn = 60.0
@@ -1107,8 +1171,9 @@ final class CardView: NSView {
         }
 
         /// Week / 5h: label, bar, figure and time to reset, in fixed columns.
-        func windowRow(_ w: UsageWindow, x0: CGFloat, x1: CGFloat, y top: CGFloat) {
-            let (labelW, pctW, resetW, gap): (CGFloat, CGFloat, CGFloat, CGFloat) = (34, 38, 50, 7)
+        func windowRow(_ w: UsageWindow, x0: CGFloat, x1: CGFloat, y top: CGFloat,
+                       labelWidth: CGFloat = 34) {
+            let (labelW, pctW, resetW, gap): (CGFloat, CGFloat, CGFloat, CGFloat) = (labelWidth, 38, 50, 7)
             let t = tone(w.pct, warn: model.warn, alert: model.alert)
             text(w.name, .systemFont(ofSize: 10.5), ink2, x: x0, y: top + 1.5, width: labelW)
             let barX = x0 + labelW + gap
@@ -1207,6 +1272,27 @@ final class CardView: NSView {
             cy += 6
         }
 
+        if let eleven = model.eleven {
+            section(tint: elevenTint) { cy in
+                let x0 = left + sectionInset, x1 = right - sectionInset
+                sectionHeader(Logos.eleven, "ElevenLabs", meta: eleven.plan, y: &cy)
+                cy += 4
+                if let credits = eleven.credits {
+                    windowRow(credits, x0: x0, x1: x1, y: cy, labelWidth: 44)
+                    cy += 17
+                    if !eleven.detail.isEmpty {
+                        text(eleven.detail, .systemFont(ofSize: 10), ink3, x: x0 + 51, y: cy,
+                             width: x1 - x0 - 51)
+                        cy += 15
+                    }
+                } else {
+                    cy += text(eleven.problem, .systemFont(ofSize: 11), alertTone.text,
+                               x: x0, y: cy, width: x1 - x0, lines: 2) + 4
+                }
+                cy += 6
+            }
+        }
+
         // footer: the MODE pill, then the sentence behind it
         let modeTone = model.mode == "NORMAL" ? okTone
             : (model.mode == "UNKNOWN" || model.mode == "CHECK-BROKEN") ? alertTone : warnTone
@@ -1218,6 +1304,578 @@ final class CardView: NSView {
         y += max(18, whyHeight + 2)
         return y + 13
     }
+}
+
+// MARK: - ElevenLabs connect window
+// ElevenLabs has no sign-in an app like this can use, so the user makes a read-only API key.
+// This window opens beside the ElevenLabs page, walks through the three steps, and hands the
+// pasted key straight to elevenlabs-usage.py on stdin; that script checks it with ElevenLabs
+// and saves it to the Keychain only if it works. The widget itself never stores the key.
+
+let elevenKeysURL = URL(string: "https://elevenlabs.io/app/settings/api-keys")!
+let windowBG = dyn(rgb(0.980, 0.980, 0.984), rgb(0.118, 0.118, 0.125))
+let stepTint = dyn(rgb(0.945, 0.945, 0.961), rgb(1, 1, 1, 0.06))
+let stepBadge = dyn(rgb(0.110, 0.110, 0.118), rgb(0.961, 0.961, 0.969))
+let stepBadgeInk = dyn(rgb(1, 1, 1), rgb(0.110, 0.110, 0.118))
+
+/// An accessory app has no menu bar, and without an Edit menu ⌘V / ⌘C / ⌘A never reach a
+/// text box, so the API key box would ignore paste. This main menu is never
+/// shown; it only carries the standard editing shortcuts (and ⌘W for the connect window).
+func editingMenu() -> NSMenu {
+    let main = NSMenu()
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let window = NSMenu(title: "Window")
+    window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    for submenu in [edit, window] {
+        main.addItem(withTitle: submenu.title, action: nil, keyEquivalent: "").submenu = submenu
+    }
+    return main
+}
+
+/// The secure key box takes the first click even while the floating window is not key, so
+/// one click into it (after copying the key in the browser) is enough to paste.
+final class FirstMouseSecureField: NSSecureTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+let chipBG = dyn(rgb(1, 1, 1), rgb(1, 1, 1, 0.07))
+let chipEdge = dyn(rgb(0, 0, 0, 0.10), rgb(1, 1, 1, 0.12))
+
+/// Text shown as a click-to-copy chip: click it and the text is on the clipboard.
+final class CopyChip: NSView {
+    private let text: String
+    private let icon = NSImageView()
+    private let done = plainLabel("Copied", size: 11, weight: .semibold, colour: okTone.text)
+    private var reset: DispatchWorkItem?
+    let row: NSStackView
+
+    init(_ text: String) {
+        self.text = text
+        let label = plainLabel(text, size: 12, weight: .medium)
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        let chip = NSStackView(views: [label, icon])
+        chip.spacing = 8
+        chip.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 9)
+        chip.translatesAutoresizingMaskIntoConstraints = false
+        row = NSStackView()
+        super.init(frame: .zero)
+        wantsLayer = true
+        addSubview(chip)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            chip.leadingAnchor.constraint(equalTo: leadingAnchor),
+            chip.trailingAnchor.constraint(equalTo: trailingAnchor),
+            chip.topAnchor.constraint(equalTo: topAnchor),
+            chip.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        done.isHidden = true
+        row.setViews([self, done], in: .leading)
+        row.spacing = 8
+        showIcon(copied: false)
+        // Exactly as wide as its text and icon: a view with no intrinsic size otherwise
+        // stretches to the column's width, and hugging priorities cannot stop it (first build).
+        widthAnchor.constraint(equalToConstant: ceil(chip.fittingSize.width)).isActive = true
+        toolTip = "Copy “\(text)”"
+    }
+    required init?(coder: NSCoder) { nil }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = 7
+        layer?.backgroundColor = chipBG.cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = chipEdge.cgColor
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func mouseDown(with event: NSEvent) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showIcon(copied: true)
+        done.isHidden = false
+        reset?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.showIcon(copied: false)
+            self?.done.isHidden = true
+        }
+        reset = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+
+    private func showIcon(copied: Bool) {
+        icon.image = NSImage(systemSymbolName: copied ? "checkmark" : "doc.on.doc",
+                             accessibilityDescription: copied ? "Copied" : "Copy")?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        icon.contentTintColor = copied ? okTone.text : ink2
+    }
+}
+
+/// A rounded box whose fill follows light/dark mode (a layer colour alone would not).
+final class TintedBox: NSView {
+    private let fill: NSColor
+    private let radius: CGFloat
+    init(fill: NSColor, radius: CGFloat) {
+        self.fill = fill
+        self.radius = radius
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { nil }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.cornerRadius = radius
+        layer?.backgroundColor = fill.cgColor
+    }
+}
+
+/// "**bold**" spans in otherwise plain text.
+func richText(_ markup: String, size: CGFloat, colour: NSColor) -> NSAttributedString {
+    let out = NSMutableAttributedString()
+    for (i, part) in markup.components(separatedBy: "**").enumerated() {
+        out.append(NSAttributedString(string: part, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: i % 2 == 1 ? .semibold : .regular),
+            .foregroundColor: i % 2 == 1 ? ink : colour]))
+    }
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = 2
+    out.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: out.length))
+    return out
+}
+
+func plainLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
+                colour: NSColor = ink) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.textColor = colour
+    return field
+}
+
+func wrappingLabel(_ markup: String, size: CGFloat, colour: NSColor, width: CGFloat) -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: "")
+    field.attributedStringValue = richText(markup, size: size, colour: colour)
+    field.preferredMaxLayoutWidth = width
+    field.translatesAutoresizingMaskIntoConstraints = false
+    field.widthAnchor.constraint(equalToConstant: width).isActive = true
+    return field
+}
+
+final class ElevenLabsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+    var onConnected: (() -> Void)?
+    var onClosed: (() -> Void)?
+    private let script: String
+    private let window: NSWindow
+    private let field = FirstMouseSecureField()
+    private let keyTitle = plainLabel("API KEY", size: 10.5, weight: .semibold, colour: ink2)
+    private let keyLength = NSTextField(labelWithString: "")
+    private let status = NSTextField(wrappingLabelWithString: "")
+    private var statusRow = NSStackView()
+    private let spinner = NSProgressIndicator()
+    private let connectButton = FirstMouseButton(title: "Connect", target: nil, action: nil)
+    private let cancelButton = FirstMouseButton(title: "Cancel", target: nil, action: nil)
+    private var connected = false
+    private var busy = false
+    private static let width: CGFloat = 412          // the content column
+    private static let windowWidth: CGFloat = 464    // the column plus 26 pt each side
+
+    init(script: String, replacing: Bool) {
+        self.script = script
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 464, height: 600),
+                          styleMask: [.titled, .closable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+        super.init()
+        window.title = replacing ? "Replace ElevenLabs key" : "Connect ElevenLabs"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = windowBG
+        window.delegate = self
+        // It must stay in sight while the user works in the ElevenLabs page beside it: a
+        // normal window sinks behind the browser on every click there.
+        window.level = .floating
+        window.hidesOnDeactivate = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        let w = ElevenLabsWindow.width
+
+        // header: the mark, then what this is for
+        let logo = NSImageView(image: Logos.eleven)
+        logo.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([logo.widthAnchor.constraint(equalToConstant: 46),
+                                     logo.heightAnchor.constraint(equalToConstant: 46)])
+        let titles = NSStackView(views: [
+            plainLabel(replacing ? "Replace your ElevenLabs key" : "Connect ElevenLabs", size: 18, weight: .semibold),
+            plainLabel("Show your ElevenLabs credits on the widget.", size: 12.5, colour: ink2)])
+        titles.orientation = .vertical
+        titles.alignment = .leading
+        titles.spacing = 2
+        let header = NSStackView(views: [logo, titles])
+        header.spacing = 14
+        header.alignment = .centerY
+
+        let intro = wrappingLabel(
+            "ElevenLabs has no sign-in for apps like this one, so the widget uses an API key that can "
+            + "**only read your account** — it can't create audio or spend credits.",
+            size: 12, colour: ink2, width: w)
+
+        let again = FirstMouseButton(title: "Open the page again", target: self, action: #selector(openPage))
+        again.isBordered = false
+        again.contentTintColor = .controlAccentColor
+        again.attributedTitle = NSAttributedString(string: "Open the page again  ↗", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.controlAccentColor])
+        let steps = [
+            ElevenLabsWindow.step(1, "Click Create Key",
+                                  "Your browser is opening **Developers → API Keys**. Click **Create Key**.",
+                                  extra: again),
+            ElevenLabsWindow.step(2, "Name it",
+                                  "Paste this as the key's name — click it to copy:",
+                                  extra: CopyChip("AI Usage Tracker").row),
+            ElevenLabsWindow.step(3, "Let it read your account, nothing else",
+                                  "Keep **Restrict Key** on. Set **User** to **Access**, and leave every other "
+                                  + "row on **No Access**.",
+                                  extra: ElevenLabsWindow.userAccessPicture()),
+            ElevenLabsWindow.step(4, "Create it, then copy the key",
+                                  "Finish creating the key. ElevenLabs shows it **only once** — copy it, then "
+                                  + "paste it below (⌘V)."),
+        ]
+        let stepStack = NSStackView(views: steps)
+        stepStack.orientation = .vertical
+        stepStack.spacing = 8
+
+        // the key box
+        field.placeholderAttributedString = NSAttributedString(string: "Paste your ElevenLabs API key",
+            attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: ink3])
+        field.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        field.bezelStyle = .roundedBezel
+        field.controlSize = .large
+        field.delegate = self
+        // One scrolling line. The default cell WRAPS: a pasted "sk_…" key broke at its
+        // underscore and the rest went to a hidden second line, so a full key showed as two
+        // dots. Scrolling keeps the dots running to the caret.
+        field.usesSingleLineMode = true
+        field.cell?.wraps = false
+        field.cell?.isScrollable = true
+        field.lineBreakMode = .byClipping
+        keyLength.font = .systemFont(ofSize: 11, weight: .medium)
+        keyLength.isHidden = true
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.widthAnchor.constraint(equalToConstant: w).isActive = true
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        spinner.isHidden = true
+        status.font = .systemFont(ofSize: 12)
+        status.preferredMaxLayoutWidth = w - 24
+        statusRow = NSStackView(views: [spinner, status])
+        statusRow.spacing = 8
+        statusRow.alignment = .top
+        statusRow.isHidden = true  // shown with the first message
+
+        let lock = NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)!
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))!)
+        lock.contentTintColor = ink3
+        let privacy = NSStackView(views: [lock, plainLabel(
+            "Saved in your Mac's Keychain. Sent only to api.elevenlabs.io.", size: 11, colour: ink3)])
+        privacy.spacing = 6
+
+        for (button, action) in [(connectButton, #selector(connect)), (cancelButton, #selector(cancel))] {
+            button.target = self
+            button.action = action
+            button.bezelStyle = .rounded
+            button.controlSize = .large
+        }
+        connectButton.keyEquivalent = "\r"
+        connectButton.isEnabled = false
+        cancelButton.keyEquivalent = "\u{1b}"
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let buttons = NSStackView(views: [spacer, cancelButton, connectButton])
+        buttons.spacing = 10
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        buttons.widthAnchor.constraint(equalToConstant: w).isActive = true
+
+        let stack = NSStackView(views: [header, intro, stepStack, keyTitle, field, keyLength, privacy,
+                                        statusRow, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.setCustomSpacing(18, after: header)
+        stack.setCustomSpacing(18, after: stepStack)
+        stack.setCustomSpacing(6, after: keyTitle)
+        stack.setCustomSpacing(8, after: field)
+        stack.setCustomSpacing(6, after: keyLength)
+        stack.setCustomSpacing(14, after: privacy)
+        stack.setCustomSpacing(18, after: statusRow)
+        stack.edgeInsets = NSEdgeInsets(top: 38, left: 26, bottom: 22, right: 26)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
+        window.contentView = content
+        window.setContentSize(NSSize(width: ElevenLabsWindow.windowWidth, height: content.fittingSize.height))
+        // Top right, so the ElevenLabs page (centred in the browser) stays usable beside it.
+        if let v = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            window.setFrameTopLeftPoint(NSPoint(x: v.maxX - window.frame.width - 20, y: v.maxY - 20))
+        } else {
+            window.center()
+        }
+    }
+
+    /// The setting to pick, drawn like the ElevenLabs control it describes: User | No Access | Access.
+    private static func userAccessPicture() -> NSView {
+        let check = NSImageView(image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)!
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))!)
+        check.contentTintColor = okTone.text
+        let chosen = NSStackView(views: [check, plainLabel("Access", size: 11.5, weight: .semibold)])
+        chosen.spacing = 4
+        chosen.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 12)
+        let chosenPill = TintedBox(fill: dyn(rgb(1, 1, 1), rgb(0.32, 0.32, 0.34)), radius: 7)
+        chosenPill.shadow = NSShadow()
+        chosen.translatesAutoresizingMaskIntoConstraints = false
+        chosenPill.addSubview(chosen)
+        let notChosen = plainLabel("No Access", size: 11.5, colour: ink2)
+        let options = NSStackView(views: [notChosen, chosenPill])
+        options.spacing = 10
+        options.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 3)
+        options.translatesAutoresizingMaskIntoConstraints = false
+        let track = TintedBox(fill: dyn(rgb(0.918, 0.918, 0.929), rgb(1, 1, 1, 0.10)), radius: 9)
+        track.addSubview(options)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [plainLabel("User", size: 12.5, weight: .medium), spacer, track])
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 5)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let card = TintedBox(fill: dyn(rgb(1, 1, 1), rgb(1, 1, 1, 0.05)), radius: 10)
+        card.addSubview(row)
+        card.translatesAutoresizingMaskIntoConstraints = false
+        // Fixed heights, centred contents: a stack in a box with no intrinsic size measured
+        // short and left the picture flush with the step's bottom edge (first build).
+        chosenPill.translatesAutoresizingMaskIntoConstraints = false
+        var pins: [NSLayoutConstraint] = [card.widthAnchor.constraint(equalToConstant: width - 24 - 22 - 12),
+                                          card.heightAnchor.constraint(equalToConstant: 38),
+                                          track.heightAnchor.constraint(equalToConstant: 28),
+                                          chosenPill.heightAnchor.constraint(equalToConstant: 22)]
+        for (inner, outer) in [(chosen, chosenPill), (options, track), (row, card)] {
+            pins += [inner.leadingAnchor.constraint(equalTo: outer.leadingAnchor),
+                     inner.trailingAnchor.constraint(equalTo: outer.trailingAnchor),
+                     inner.centerYAnchor.constraint(equalTo: outer.centerYAnchor)]
+        }
+        NSLayoutConstraint.activate(pins)
+        return card
+    }
+
+    /// One numbered step: a dark numbered circle, a title, and the instruction under it.
+    private static func step(_ number: Int, _ title: String, _ body: String, extra: NSView? = nil) -> NSView {
+        let badge = TintedBox(fill: stepBadge, radius: 11)
+        let digit = plainLabel("\(number)", size: 12, weight: .bold, colour: stepBadgeInk)
+        digit.alignment = .center
+        digit.translatesAutoresizingMaskIntoConstraints = false
+        badge.addSubview(digit)
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            badge.widthAnchor.constraint(equalToConstant: 22), badge.heightAnchor.constraint(equalToConstant: 22),
+            digit.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+            digit.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+        ])
+        let textWidth = width - 24 - 22 - 12
+        var lines: [NSView] = [plainLabel(title, size: 13, weight: .semibold),
+                               wrappingLabel(body, size: 12, colour: ink2, width: textWidth)]
+        if let extra { lines.append(extra) }
+        let column = NSStackView(views: lines)
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 4
+        let row = NSStackView(views: [badge, column])
+        row.alignment = .top
+        row.spacing = 12
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let box = TintedBox(fill: stepTint, radius: 12)
+        box.addSubview(row)
+        box.translatesAutoresizingMaskIntoConstraints = false
+        // Padding as explicit constraints: a top-aligned stack dropped its bottom inset, and
+        // every step's last line sat on the box's edge (first build).
+        NSLayoutConstraint.activate([
+            box.widthAnchor.constraint(equalToConstant: width),
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12),
+            column.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+        ])
+        return box
+    }
+
+    /// Bring it forward and focus the key box (reopened from a menu).
+    func present() {
+        NSApp.activate(ignoringOtherApps: true)  // an accessory app is never frontmost
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(field)
+    }
+
+    /// Show it without taking focus, so the browser opening beside it keeps the keyboard.
+    func showBeside() {
+        window.orderFrontRegardless()
+        window.makeFirstResponder(field)
+    }
+
+    @objc private func openPage() { NSWorkspace.shared.open(elevenKeysURL) }
+
+    @objc private func cancel() { window.close() }
+
+    func controlTextDidChange(_: Notification) {
+        if !busy && !connected { connectButton.isEnabled = !field.stringValue.isEmpty }
+        showKeyLength()
+    }
+
+    /// The dots hide the key, so say how much arrived: a whole key is dozens of characters.
+    private func showKeyLength() {
+        let count = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).count
+        keyLength.isHidden = count == 0 || connected
+        guard count > 0 else { return }
+        let out = NSMutableAttributedString()
+        if let tick = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .bold).applying(.init(paletteColors: [okTone.text]))) {
+            let attachment = NSTextAttachment()
+            attachment.image = tick
+            attachment.bounds = NSRect(x: 0, y: -1, width: tick.size.width, height: tick.size.height)
+            out.append(NSAttributedString(attachment: attachment))
+            out.append(NSAttributedString(string: " "))
+        }
+        out.append(NSAttributedString(string: "\(count) characters", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: ink2]))
+        keyLength.attributedStringValue = out
+    }
+
+    @objc private func connect() {
+        if connected { window.close(); return }
+        let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !busy else { return }
+        busy = true
+        connectButton.isEnabled = false
+        field.isEnabled = false
+        spinner.isHidden = false
+        spinner.startAnimation(nil)
+        say("Checking the key with ElevenLabs…", colour: ink2)
+        let script = self.script
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = runScript(script, ["--connect"], input: key)
+            DispatchQueue.main.async { self.finish(result) }
+        }
+    }
+
+    private func finish(_ result: [String: Any]?) {
+        busy = false
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        if result?["ok"] as? Bool == true {
+            showConnected(plan: result?["plan"] as? String ?? "", pct: cleanPct(result?["pct"]))
+            onConnected?()
+        } else {
+            say(ElevenLabsWindow.explain(result?["reason"] as? String ?? "no-answer"),
+                colour: alertTone.text, symbol: "exclamationmark.triangle.fill")
+            field.isEnabled = true
+            connectButton.isEnabled = !field.stringValue.isEmpty
+            window.makeFirstResponder(field)
+        }
+    }
+
+    private func showConnected(plan: String, pct: Double?) {
+        connected = true
+        field.stringValue = ""
+        field.isEnabled = false
+        field.isHidden = true      // the job is done: the box goes, the confirmation stays
+        keyTitle.isHidden = true
+        keyLength.isHidden = true
+        say("Connected" + (plan.isEmpty ? "" : " · \(plan) plan")
+            + (pct.map { " · \(Int($0.rounded()))% of this period's credits used" } ?? "")
+            + ". It's on your widget now.", colour: okTone.text, symbol: "checkmark.circle.fill")
+        connectButton.title = "Done"
+        connectButton.isEnabled = true
+        cancelButton.isHidden = true
+    }
+
+    private func say(_ text: String, colour: NSColor, symbol: String? = nil) {
+        let out = NSMutableAttributedString()
+        if let symbol, let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)
+                .applying(.init(paletteColors: [.white, colour]))) {
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = NSRect(x: 0, y: -2, width: image.size.width, height: image.size.height)
+            out.append(NSAttributedString(attachment: attachment))
+            out.append(NSAttributedString(string: "  "))
+        }
+        out.append(NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: colour]))
+        status.attributedStringValue = out
+        statusRow.isHidden = false
+        // Only the height follows the content: a stack's fitting width can drop its trailing
+        // inset, which clipped the right edge (seen on the first build).
+        let height = window.contentView?.fittingSize.height ?? window.frame.height
+        window.setContentSize(NSSize(width: ElevenLabsWindow.windowWidth, height: height))
+    }
+
+    /// What went wrong, and what to do about it — in the user's words, not the API's.
+    static func explain(_ reason: String) -> String {
+        if reason.hasPrefix("missing-permission:") {
+            let named = String(reason.dropFirst("missing-permission:".count))
+            return "This key can't read your account yet. In ElevenLabs, open the key's ⋯ menu → Edit, "
+                + "set User to Access" + (named.isEmpty ? "" : " (ElevenLabs calls it “\(named)”)")
+                + ", save, then click Connect again."
+        }
+        switch reason {
+        case "not-a-key": return "That doesn't look like a whole API key. Copy it again from ElevenLabs."
+        case "key-rejected": return "ElevenLabs didn't accept this key. Check you copied all of it — if the "
+            + "full key is no longer shown, create a new one."
+        case "rate-limited": return "ElevenLabs asked to slow down. Wait a minute, then click Connect again."
+        case "unreachable": return "Couldn't reach ElevenLabs. Check your internet connection and try again."
+        case "keychain-write-failed": return "ElevenLabs accepted the key, but your Keychain didn't save it. "
+            + "Try again."
+        case "no-answer": return "The widget couldn't run its ElevenLabs check. Try again."
+        default: return "ElevenLabs answered with an error (\(reason)). Try again in a moment."
+        }
+    }
+
+    /// For --shot-connect: put the window in one of its states without touching the network.
+    func preview(_ state: String) {
+        switch state {
+        case "success": showConnected(plan: "Creator", pct: 37)
+        case "permission":
+            say(ElevenLabsWindow.explain("missing-permission:user_read"),
+                colour: alertTone.text, symbol: "exclamationmark.triangle.fill")
+        case "error":
+            say(ElevenLabsWindow.explain("key-rejected"),
+                colour: alertTone.text, symbol: "exclamationmark.triangle.fill")
+        case "pasted":  // a full-length (fake) key, inserted the way a paste inserts it
+            window.makeFirstResponder(field)
+            (field.currentEditor() as? NSTextView)?.insertText(
+                "sk_" + String(repeating: "0", count: 48), replacementRange: NSRange(location: NSNotFound, length: 0))
+            controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        default: break
+        }
+    }
+
+    func pngData() -> Data? {
+        guard let view = window.contentView?.superview ?? window.contentView else { return nil }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    func windowWillClose(_: Notification) { onClosed?() }
 }
 
 // MARK: - app
@@ -1259,7 +1917,7 @@ final class CardPanel {
         panel.setFrameUsingName(autosaveName)
 
         for (button, symbol, help, action) in [
-            (addButton, "plus", "Add a Codex account", #selector(Widget.addAccount)),
+            (addButton, "plus", "Add an account or key", #selector(Widget.showAddMenu(_:))),
             (moreButton, "ellipsis", "Accounts", #selector(Widget.showAccountsMenu(_:))),
             (close, "xmark", "Close (reopen from Spotlight)", #selector(Widget.hidePanel)),
         ] {
@@ -1347,6 +2005,7 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var timer: Timer?
     var completionSources: [String: DispatchSourceFileSystemObject] = [:]
     var deviceLogins: [String: DeviceLoginWindow] = [:]  // keyed by canonical CODEX_HOME
+    var elevenWindow: ElevenLabsWindow?
     var busy = false
     var hidden = false
     var chipText = ""  // the menu bar title as text, so --dump can show it headless
@@ -1373,12 +2032,20 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 loginShot(path)
                 exit(0)
             }
+            if let shot = connectShot {  // the ElevenLabs window only: no key, no network
+                let ui = ElevenLabsWindow(script: "/usr/bin/false", replacing: false)
+                ui.preview(shot.state)
+                if let png = ui.pngData() { try? png.write(to: URL(fileURLWithPath: shot.path)) }
+                print("wrote \(shot.path)")
+                exit(0)
+            }
             if let files = chipFrom {
                 func load(_ path: String) -> [String: Any]? {
                     FileManager.default.contents(atPath: path)
                         .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
                 }
-                build(codex: load(files[0]), mode: load(files[1]))
+                build(codex: load(files[0]), mode: load(files[1]),
+                      eleven: files.count > 2 ? load(files[2]) : nil)
                 let names = [(green, "green"), (amber, "amber"), (red, "red")]
                 print(chipSegments.map { segment in
                     segment.0 + ":" + (names.first { $0.0 === segment.1 }?.1 ?? "?")
@@ -1469,7 +2136,21 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
+    /// ＋ offers every kind of account the widget can show.
+    @objc func showAddMenu(_ sender: NSButton) {
+        NSApp.activate(ignoringOtherApps: true)  // an accessory app is never frontmost
+        let menu = NSMenu()
+        for (title, action) in [("Codex account…", #selector(addAccount)),
+                                ("Claude account…", #selector(addClaudeAccount)),
+                                (model.eleven == nil ? "ElevenLabs key…" : "Replace ElevenLabs key…",
+                                 #selector(addElevenLabsKey))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
     func buildStatusItem() {
+        NSApp.mainMenu = editingMenu()
         let menu = NSMenu()
         menu.addItem(withTitle: "Show widget", action: #selector(showPanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Refresh now", action: #selector(refreshNow), keyEquivalent: "r").target = self
@@ -1566,10 +2247,28 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.submenu = sub
         }
         menu.addItem(.separator())
+        let elevenHeader = menu.addItem(withTitle: "ElevenLabs", action: nil, keyEquivalent: "")
+        elevenHeader.isEnabled = false
+        if let eleven = model.eleven {
+            let item = menu.addItem(withTitle: eleven.plan.isEmpty ? "API key" : "\(eleven.plan) plan",
+                                    action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for (title, action) in [("Replace key…", #selector(addElevenLabsKey)),
+                                    ("Open ElevenLabs API keys", #selector(openElevenLabsKeys)),
+                                    ("Remove key…", #selector(removeElevenLabsKey))] {
+                sub.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+            }
+            item.submenu = sub
+        } else {
+            menu.addItem(withTitle: "Not connected", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Add Codex account…",
                      action: #selector(addAccount), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Add Claude account…",
                      action: #selector(addClaudeAccount), keyEquivalent: "").target = self
+        menu.addItem(withTitle: model.eleven == nil ? "Add ElevenLabs key…" : "Replace ElevenLabs key…",
+                     action: #selector(addElevenLabsKey), keyEquivalent: "").target = self
     }
 
     /// Menus are cheap compared with one usage fetch, so rebuild just before display as
@@ -1979,6 +2678,42 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
         accountsChanged()
     }
 
+    var elevenScript: String { appHome + "/elevenlabs-usage.py" }
+
+    /// Opens the ElevenLabs API keys page and, beside it, the window that walks through
+    /// making a read-only key and takes it. Nothing is saved until ElevenLabs accepts it.
+    @objc func addElevenLabsKey() {
+        if let open = elevenWindow {
+            open.present()
+            return
+        }
+        let ui = ElevenLabsWindow(script: elevenScript, replacing: model.eleven != nil)
+        ui.onConnected = { [weak self] in self?.accountsChanged() }
+        ui.onClosed = { [weak self] in self?.elevenWindow = nil }
+        elevenWindow = ui
+        // One click does both: the page opens in the browser, and the floating window sits
+        // in front of it at the top right (it took two clicks when the browser covered it).
+        NSWorkspace.shared.open(elevenKeysURL)
+        ui.showBeside()
+    }
+
+    @objc func openElevenLabsKeys() { NSWorkspace.shared.open(elevenKeysURL) }
+
+    @objc func removeElevenLabsKey() {
+        let a = alert("Remove the ElevenLabs key?",
+                      "The widget stops showing ElevenLabs. The key itself still works in ElevenLabs — "
+                      + "delete it there too if you no longer need it.", style: .warning)
+        a.addButton(withTitle: "Remove")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard runScript(elevenScript, ["--forget"])?["ok"] as? Bool == true else {
+            _ = alert("Could not remove the key", "Your Keychain did not delete it. Try again.",
+                      style: .critical).runModal()
+            return
+        }
+        accountsChanged()
+    }
+
     @objc func refreshNow() { fetch(sync: false) }
 
     @objc func toggleDesktop(_ item: NSMenuItem) {
@@ -1996,8 +2731,9 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Order matters — see the file header.
             let codex = runJSON(appHome + "/statusline.py")
             let mode = runJSON(appHome + "/work-mode.py")
+            let eleven = runJSON(self.elevenScript)
             let apply = {
-                self.build(codex: codex, mode: mode)
+                self.build(codex: codex, mode: mode, eleven: eleven)
                 self.busy = false
             }
             if sync { apply() } else { DispatchQueue.main.async(execute: apply) }
@@ -2005,7 +2741,7 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if sync { work() } else { DispatchQueue.global(qos: .utility).async(execute: work) }
     }
 
-    func build(codex: [String: Any]?, mode: [String: Any]?) {
+    func build(codex: [String: Any]?, mode: [String: Any]?, eleven: [String: Any]? = nil) {
         var m = Model()
         m.warn = cleanPct(codex?["warn_at"]) ?? 60
         m.alert = cleanPct(codex?["alert_at"]) ?? 85
@@ -2082,6 +2818,25 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.claudeReadable = false
             chips.append(("CL?", red))
         }
+        // ElevenLabs only once a key is saved: no key, no section and no chip segment.
+        if let e = eleven, e["connected"] as? Bool == true {
+            var row = ElevenRow(plan: e["plan"] as? String ?? "")
+            if (e["reason"] as? String) == nil, let pct = cleanPct(e["pct"]) {
+                row.credits = UsageWindow(name: "Credits", pct: pct,
+                                          reset: shortReset(e["resets_at"] as? Double), stale: false)
+                if let used = e["used"] as? Double, let limit = e["limit"] as? Double {
+                    row.detail = "\(compactCount(used)) of \(compactCount(limit)) credits"
+                }
+                if ["past_due", "incomplete"].contains(e["status"] as? String ?? "") {
+                    row.detail += (row.detail.isEmpty ? "" : " · ") + "payment due"
+                }
+                chips.append(("EL" + String(Int(pct.rounded())), colour(pct, warn: m.warn, alert: m.alert)))
+            } else {
+                row.problem = elevenProblem(e["reason"] as? String ?? "")
+                chips.append(("EL?", red))
+            }
+            m.eleven = row
+        }
         m.mode = mode?["mode"] as? String ?? "UNKNOWN"
         // The card already shows Claude's figures, so a NORMAL verdict needs only its reason.
         let why = mode?["why"] as? String ?? ""
@@ -2113,15 +2868,17 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
             out.append(NSAttributedString(attachment: attachment))
             plain(" ")
         }
-        var codexStarted = false
+        var started = false, codexStarted = false
         for (text, level) in chips {
-            if text.hasPrefix("CL") {
-                if codexStarted { plain("  |  ", .tertiaryLabelColor) }
-                logo(Logos.claude)
+            if text.hasPrefix("CL") || text.hasPrefix("EL") {
+                if started { plain("  |  ", .tertiaryLabelColor) }
+                logo(text.hasPrefix("CL") ? Logos.claude : Logos.eleven)
                 plain(String(text.dropFirst(2)), chipInk(level))
+                started = true
                 continue
             }
             if !codexStarted { logo(Logos.codex); codexStarted = true } else { plain(" ") }
+            started = true
             let label = text.prefix { !$0.isNumber && $0 != "—" && $0 != "?" && $0 != "*" }
             plain(String(label), .secondaryLabelColor)
             plain(String(text.dropFirst(label.count)), chipInk(level))
@@ -2143,13 +2900,20 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         walk(menu, depth: 0)
+        // The hidden editing menu, with its shortcuts, so a test can see ⌘V is wired.
+        for top in NSApp.mainMenu?.items ?? [] {
+            for item in top.submenu?.items ?? [] where !item.isSeparatorItem {
+                let action = item.action.map(NSStringFromSelector) ?? ""
+                print("main\t\(top.title) > \(item.title)\t\(item.isEnabled)\t\(action)\t⌘\(item.keyEquivalent)")
+            }
+        }
     }
 
     /// Print what the card holds. Cheap, and it catches parse/order regressions.
     func dumpText() {
         let m = model
         func row(_ w: UsageWindow) -> String {
-            "    " + w.name.padding(toLength: 6, withPad: " ", startingAt: 0)
+            "    " + w.name.padding(toLength: 8, withPad: " ", startingAt: 0)
                 + (String(Int(w.pct.rounded())) + "%" + (w.stale ? "*" : "")).padding(toLength: 7, withPad: " ", startingAt: 0)
                 + w.reset
         }
@@ -2161,6 +2925,11 @@ final class Widget: NSObject, NSApplicationDelegate, NSMenuDelegate {
         print("Claude" + (m.claudePlan.isEmpty ? "" : "  (" + m.claudePlan + ")"))
         m.claude.forEach { print(row($0)) }
         if m.claude.isEmpty { print("    unreadable") }
+        if let e = m.eleven {
+            print("ElevenLabs" + (e.plan.isEmpty ? "" : "  (" + e.plan + ")"))
+            if let w = e.credits { print(row(w) + (e.detail.isEmpty ? "" : "  " + e.detail)) }
+            else { print("    " + e.problem) }
+        }
         print("mode: \(m.mode) — \(m.why)")
         print("menu bar: \(chipText)")
         print("accounts: " + loadAccounts().map { "\($0.label)=\($0.home)" }.joined(separator: " "))
