@@ -44,7 +44,9 @@ ONE PARSING TRAP, MEASURED THE DAY THIS WAS WRITTEN
   at 100% ("weekly_scoped", model Fable) while the account itself was at 75%. Taking the
   max of that array would have thrown every session into CODEX-FIRST on a limit that
   binds a model we never use. Only `seven_day.utilization` and `five_hour.utilization`
-  are ever read here.
+  are ever read here. A plan without a 5h window (Ultra, measured 2026-11-29) sends
+  `"five_hour": null`; that window then drops out of the decision. A window that is
+  absent or malformed still fails the read, because that means the format changed.
 
 RELIEF NEEDS A *LIVE* CODEX FIGURE
   A `*` rollout scrape is a floor with no bound on its error (statusline.py's header
@@ -86,6 +88,10 @@ CLAUDE_TRIP = 90.0    # Claude at/above this = start conserving
 CODEX_RELIEF = 80.0   # a Codex account strictly under this = relief is real
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# The plan's display name ("Ultra"). The login in the Keychain keeps the plan it was issued
+# under: it still said Max 5× after an upgrade to Ultra (measured 2026-11-29).
+PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+PLAN_TTL = 60 * 60  # a plan changes rarely: re-read its name at most hourly
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 # Claude Code keeps its login here instead of the Keychain on some setups.
 CRED_FILE = os.path.join(HOME, ".claude", ".credentials.json")
@@ -127,8 +133,8 @@ CLAUDE_BLIND_RETRY = 10 * 60
 
 # ------------------------------------------------------------------ Claude usage
 
-# The plan the widget names on its Claude header ("Max 5×"), from the same Keychain read
-# as the token — a label only, never a secret.
+# The login's own plan label ("Max 5×"), from the same Keychain read as the token — a label
+# only, never a secret. It is the fallback when the account profile cannot name the plan.
 CLAUDE_PLAN = None
 
 
@@ -382,12 +388,13 @@ def claude_fetch():
     token, reason = claude_token()
     if not token:
         return None, reason, 0
-    req = urllib.request.Request(USAGE_URL, headers={
+    headers = {
         "Authorization": "Bearer " + token,
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": CLAUDE_UA,
         "Accept": "application/json",
-    })
+    }
+    req = urllib.request.Request(USAGE_URL, headers=headers)
     # Never follow a redirect: urllib copies headers onto the redirected request, which
     # would hand the OAuth bearer token to whatever host the 3xx names.
     opener = urllib.request.build_opener(_NoRedirect)
@@ -415,11 +422,40 @@ def claude_fetch():
 
     seven, seven_reset = window("seven_day")
     five, five_reset = window("five_hour")
-    missing = [name for name, value in (("7d", seven), ("5h", five)) if value is None]
+    # Ultra has no 5h window and sends `"five_hour": null` (measured 2026-11-29). Failing the
+    # whole read on that left the pre-upgrade figure on the card. Only that explicit null
+    # means "no such window": absent or malformed still fails, as a format change.
+    no_5h = five is None and "five_hour" in body and body["five_hour"] is None
+    missing = [name for name, value in (("7d", seven), ("5h", five))
+               if value is None and not (name == "5h" and no_5h)]
     if missing:
         return None, "missing-%s-window-in-response" % "-and-".join(missing), 0
-    return {"7d": seven, "5h": five,
-            "resets_7d": seven_reset, "resets_5h": five_reset, "plan": CLAUDE_PLAN}, None, 0
+    plan, plan_at = plan_name(opener, headers, claude_cache_load().get("usage"))
+    return {"7d": seven, "5h": five, "resets_7d": seven_reset, "resets_5h": five_reset,
+            "absent": ["5h"] if no_5h else [], "plan": plan, "plan_at": plan_at}, None, 0
+
+
+def plan_name(opener, headers, previous):
+    """(display name, read-at epoch) of the current plan, for the widget's Claude header.
+
+    The account profile names the plan ("Ultra"); the Keychain login is only the fallback.
+    Re-read at most hourly. A failed read costs the label alone, never the usage figure.
+    """
+    prev = previous if isinstance(previous, dict) else {}
+    at = prev.get("plan_at") if isinstance(prev.get("plan_at"), (int, float)) else 0
+    if prev.get("plan") and 0 <= time.time() - at < PLAN_TTL:
+        return prev["plan"], at
+    name = None
+    try:
+        with opener.open(urllib.request.Request(PROFILE_URL, headers=headers),
+                         timeout=CLAUDE_TIMEOUT) as resp:
+            org = json.loads(resp.read().decode("utf-8", "replace")).get("organization") or {}
+            name = org.get("plan_display_name")
+    except Exception:
+        pass
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:40], time.time()
+    return CLAUDE_PLAN, time.time()  # tried: the login's label until the next hourly read
 
 
 # ------------------------------------------------------------------- Codex usage
@@ -472,7 +508,9 @@ def decide(claude, claude_reason, codex, codex_unknown=None):
                 "why": "Claude usage could not be read (%s)" % claude_reason}
 
     seven, five = claude.get("7d"), claude.get("5h")
-    missing = [w for w, pct in (("7d", seven), ("5h", five)) if pct is None]
+    # A window the plan does not have (Ultra: no 5h) is not an unreadable one.
+    absent = claude.get("absent") or []
+    missing = [w for w, pct in (("7d", seven), ("5h", five)) if pct is None and w not in absent]
     if missing:
         return {"mode": "UNKNOWN", "codex": codex, "claude": claude,
                 "why": "Claude %s usage could not be read" % " + ".join(missing)}

@@ -220,6 +220,89 @@ try:
     check("age_text renders hours", wm.age_text(29126) == "8h 5m", wm.age_text(29126))
     check("age_text renders minutes", wm.age_text(2400) == "40m", wm.age_text(2400))
     check("age_text renders seconds", wm.age_text(30) == "30s", wm.age_text(30))
+
+    # ------------------------------------- 8. a plan with no 5h window (Ultra, 2026-11-29)
+    print("\n=== Ultra has no 5h window: a null window is not an unreadable one ===")
+    import contextlib, io, urllib.error as _ue
+    wipe(wm)
+    wm = fresh_module(tmp)
+    login = _json.dumps({"claudeAiOauth": {
+        "accessToken": "a", "refreshToken": "r", "expiresAt": int((time.time() + 3600) * 1000),
+        "subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"}})
+    wm.subprocess.run = lambda *a, **k: _sp.CompletedProcess(a, 0, stdout=login, stderr="")
+
+    class _Resp:
+        def __init__(self, obj):
+            self.data = _json.dumps(obj).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self.data
+
+    class Anthropic:
+        """Answers the usage and profile endpoints and records which were asked."""
+        def __init__(self, usage, plan="Ultra"):
+            self.usage, self.plan, self.calls = usage, plan, []
+
+        def open(self, req, timeout=None):
+            self.calls.append(req.full_url.rsplit("/", 1)[-1])
+            if req.full_url.endswith("/api/oauth/profile"):
+                if self.plan is None:
+                    raise _ue.HTTPError(req.full_url, 500, "down", {}, None)
+                return _Resp({"organization": {"plan_display_name": self.plan}})
+            return _Resp(self.usage)
+
+    # The measured Ultra response: five_hour null, the weekly window live.
+    ultra = {"five_hour": None, "seven_day": {"utilization": 3.0, "resets_at": iso(400000)},
+             "limits": [{"kind": "weekly_scoped", "percent": 100}]}
+    api = Anthropic(ultra)
+    openers = []
+    wm.urllib.request.build_opener = lambda *a: (openers.append(a), api)[1]
+    usage, reason = wm.claude_usage()
+    check("a null 5h window still gives a live figure",
+          usage is not None and reason is None and usage["7d"] == 3.0
+          and usage["5h"] is None and not usage["stale"], (usage, reason))
+    check("and it is recorded as a window this plan does not have",
+          bool(usage) and usage.get("absent") == ["5h"], usage)
+    check("the plan name comes from the account, not the login issued before the upgrade",
+          bool(usage) and usage.get("plan") == "Ultra", usage and usage.get("plan"))
+    check("the token reaches the profile only through the no-redirect opener",
+          "profile" in api.calls and bool(openers)
+          and all(getattr(wm, "_NoRedirect", None) in a for a in openers), (api.calls, openers))
+    d = wm.decide(usage, None, [])
+    check("3% on a plan without a 5h window is NORMAL, not UNKNOWN", d["mode"] == "NORMAL", d)
+    hot = wm.decide(dict(usage or {}, **{"7d": 93.0}), None, [])
+    check("the weekly window alone still trips the mode",
+          hot.get("tripped") == ["7d"] and hot["mode"] != "NORMAL", hot)
+    shown = io.StringIO()
+    with contextlib.redirect_stdout(shown):
+        wm.report(d)
+    text = shown.getvalue()
+    check("the report shows the week and no 5h row",
+          " 7d " in text and " 5h " not in text and "UNREADABLE" not in text, text)
+
+    wm.claude_cache_store(dict(wm.claude_cache_load(), at=time.time() - wm.CLAUDE_TTL - 1))
+    api.calls = []
+    usage, _ = wm.claude_usage()
+    check("within the hour the next live read reuses the plan name (one request, not two)",
+          api.calls == ["usage"] and bool(usage) and usage.get("plan") == "Ultra", api.calls)
+
+    wipe(wm)
+    api.plan, api.calls = None, []
+    usage, _ = wm.claude_usage()
+    check("a failed profile read costs only the label: the login's plan is shown",
+          bool(usage) and usage["7d"] == 3.0 and usage.get("plan") == "Max 5×", usage)
+
+    wipe(wm)
+    api.usage = {"seven_day": {"utilization": 3.0, "resets_at": iso(400000)}}
+    usage, reason = wm.claude_usage()
+    check("a 5h window MISSING from the response still fails (the format changed)",
+          usage is None and reason == "missing-5h-window-in-response", (usage, reason))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

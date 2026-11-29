@@ -3,7 +3,8 @@
 ## What it does
 
 Shows, on the macOS desktop and in the menu bar, how much of each Codex account's usage
-windows (7-day, plus 5-hour when reported) and Claude Code's 7-day and 5-hour windows is spent,
+windows (7-day, plus 5-hour when reported) and Claude Code's 7-day and (on plans that have
+one) 5-hour windows is spent,
 plus a MODE verdict (NORMAL / CODEX-FIRST / NO-RELIEF / UNKNOWN), and, once the user adds
 an API key, ElevenLabs credits used. The Codex and Claude figures are also available in a
 terminal (`ai-usage`) and, optionally, as a Claude Code status line.
@@ -33,7 +34,9 @@ terminal (`ai-usage`) and, optionally, as a Claude Code status line.
   rollout slot 20 s) under a lock.
 - `scripts/work-mode.py` — Claude reader + verdict. Reads the Claude Code OAuth token
   from the Keychain (`/usr/bin/security`, fallback `~/.claude/.credentials.json`), calls
-  `api.anthropic.com/api/oauth/usage` (free), caches 120 s with single-flight `flock`,
+  `api.anthropic.com/api/oauth/usage` (free) and, at most hourly, `/api/oauth/profile` for
+  the plan's name (the Keychain login keeps the plan it was issued under; it is the
+  fallback), caches 120 s with single-flight `flock`,
   per-failure cooldowns and `retry-after`, then `decide()` computes the MODE. Codex is
   consulted only when Claude is at/above 90 %.
 - `scripts/elevenlabs-usage.py` — ElevenLabs reader. Reads the key from the login
@@ -80,6 +83,8 @@ terminal (`ai-usage`) and, optionally, as a Claude Code status line.
   before display; the widget never converts an unchecked Double to Int.
 - A `*` (non-live) Codex figure never yields a dispatch recommendation or relief.
 - UNKNOWN is never shown as NORMAL; a crashed check exits 3 with CHECK-BROKEN.
+- `"five_hour": null` (Ultra has no 5h window) records the window as `absent` and leaves it
+  out of the MODE; a missing or malformed window still fails the read as a format change.
 - A Claude token past its `expiresAt` is never sent (it only earns 401s, then a 429);
   the reason names `claude -p hi`. This tool never renews or rewrites the Claude login.
 - Sign-in and sign-out for the default Claude account run with `CLAUDE_CONFIG_DIR`
@@ -112,6 +117,11 @@ terminal (`ai-usage`) and, optionally, as a Claude Code status line.
   still caught, because the error names the missing one.
 
 ## Changelog
+
+- 2026-11-29 — Claude Ultra: its usage response has `"five_hour": null`, which failed every
+  read, so the card kept the pre-upgrade figure (starred) and the MODE went UNKNOWN. A null
+  5h window is now a window the plan lacks. The plan name comes from the account profile,
+  because the Keychain login still named the old plan.
 
 - 2026-11-27 — ElevenLabs credits: a third reader, a guided connect window (one click
   opens the page and the steps; it floats above the browser; paste works; a single-line

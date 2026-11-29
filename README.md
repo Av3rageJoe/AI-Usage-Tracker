@@ -1,8 +1,9 @@
 # AI Usage Tracker
 
 A small macOS desktop widget that shows how much of your **OpenAI Codex** and **Claude
-Code** subscription usage is left — per Codex account, plus Claude's own 7-day and 5-hour
-windows — so you know which one to use before you start a big task. It can also show your
+Code** subscription usage is left — per Codex account, plus Claude's own 7-day window and,
+on plans that have one, its 5-hour window — so you know which one to use before you start
+a big task. It can also show your
 **ElevenLabs** credits.
 
 <img src="docs/images/widget.png" alt="The AI Usage Tracker card: a Codex section with accounts A (most headroom) and B (5-hour limit reached), a Claude section with its weekly and 5-hour windows and plan, an ElevenLabs section with the credits used, and a NORMAL mode pill" width="300">
@@ -170,6 +171,7 @@ AI Usage Tracker.app  (Swift, every 5 min)
  ├─ /usr/bin/python3 ~/.ai-usage-tracker/work-mode.py --json
  │     read the Claude Code login from the macOS Keychain ("Claude Code-credentials")
  │     → GET api.anthropic.com/api/oauth/usage  (free, no tokens used)
+ │     → GET api.anthropic.com/api/oauth/profile  (the plan's name, at most hourly)
  │     → decide the MODE
  └─ /usr/bin/python3 ~/.ai-usage-tracker/elevenlabs-usage.py --json
        read your ElevenLabs key from the Keychain ("ElevenLabs API key (AI Usage Tracker)")
@@ -235,6 +237,7 @@ rather than a public issue.
 | An account shows `no-auth` | That folder has no Codex login yet. Sign in as above, or remove the account. |
 | Claude shows `login expired …` | Claude Code renews its login only while the `claude` CLI runs; the Claude desktop app never renews it. Run `claude -p hi` in Terminal once, and the widget picks it up within 5 minutes. |
 | Claude shows `budget unreadable` | Make sure Claude Code is signed in to a Claude plan with `claude auth login`. API-key billing has no usage windows. |
+| Claude shows a week row but no 5h row | Your plan has no 5-hour window (Ultra, for one). Only the week counts toward the mode. |
 | Every figure has a `*` | The live read is failing, for example because you're offline. The numbers shown are estimates from local logs. |
 | Connecting ElevenLabs says the key was rejected | Copy the whole key again. ElevenLabs shows a key only once, so if you've lost it, create a new one. |
 | Connecting ElevenLabs says a permission is missing | Edit the key in ElevenLabs, set **User** to **Access**, then click **Connect** again. |
